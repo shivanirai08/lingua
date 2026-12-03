@@ -57,7 +57,7 @@ A Duolingo-inspired mobile app where an AI teacher joins you on a live voice cal
 |---|---|---|
 | 🎙️ | **Live AI voice teacher** | A real-time AI tutor joins a Stream call, teaches one word at a time, and reacts to what you actually said. |
 | 💬 | **Live captions** | Both your speech and the teacher's are transcribed on screen as you talk. |
-| 🌍 | **6 languages** | Spanish, French, Japanese, Korean, German, and Chinese. |
+| 🌍 | **4 available languages** | Spanish, French, Japanese, and German. |
 | 📚 | **Structured lessons** | Units → lessons with vocabulary, phrases, multiple-choice, translate, and listening activities. |
 | ⚡ | **XP & progress** | Earn XP, complete lessons, and keep your streak, all persisted locally. |
 | 🔐 | **Authentication** | Email + social sign-in powered by Clerk, with email verification. |
@@ -90,7 +90,7 @@ sequenceDiagram
 1. **The app never holds secrets.** It asks the Expo API route `/api/stream-token` for a Stream token, which verifies the Clerk session before signing one.
 2. **The app joins a Stream call** whose ID encodes the language and lesson (for example, `lesson-es-lesson-1-user_123`).
 3. **`/api/agent-session`** asks the Python Vision Agent service to join that same call.
-4. **The agent** (built on [Stream Vision Agents](https://visionagents.ai)) connects to **OpenAI Realtime** and uses server-side voice activity detection, so it stops talking as soon as you start.
+4. **The agent** (built on [Stream Vision Agents](https://visionagents.ai)) connects to **OpenAI Realtime** and uses server-side voice activity detection to interrupt its speech when you start talking.
 5. **Transcripts** flow back to the app as custom call events and render as live captions.
 
 The system prompt keeps the teacher strict: one word at a time, never pretending you answered, and always waiting for your real reply.
@@ -194,7 +194,7 @@ In a second terminal, from the project root:
 npx expo run:android   # or: npx expo run:ios
 ```
 
-After the first native build you can just run `npx expo start` and open the installed dev build.
+After the first native build, run `npx expo start --dev-client` and open the installed development build.
 
 > **On a physical device?** Set `VISION_AGENT_URL` to your computer's LAN IP (for example, `http://192.168.1.20:8000`) so the API route can reach the agent.
 
@@ -223,6 +223,7 @@ After the first native build you can just run `npx expo start` and open the inst
 | `npm run ios` | Build and run on iOS |
 | `npm run web` | Run in the browser (no live AI calls) |
 | `npm run lint` | Lint with ESLint (Expo config) |
+| `npx tsc --noEmit` | Check TypeScript types |
 | `uv run main.py serve` | Start the AI teacher service (inside `vision-agent/`) |
 
 ---
@@ -269,8 +270,6 @@ All content is plain, typed TypeScript, with no database required.
 - Built as a hands-on learning project, feature by feature
 
 <div align="center">
-
-Made with ❤️ by [Srayansh Gupta](https://github.com/SRAYANSH-GUPTA)
 
 ⭐ Star the repo if it helped you learn something!
 
