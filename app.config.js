@@ -1,3 +1,11 @@
+import { withInfoPlist } from "@expo/config-plugins";
+
+const withVoiceOnlyWebRTC = (config) =>
+  withInfoPlist(config, (config) => {
+    delete config.modResults.NSCameraUsageDescription;
+    return config;
+  });
+
 export default {
   expo: {
     name: "duolingo-clone",
@@ -14,6 +22,7 @@ export default {
     },
     android: {
       package: "com.jsmastery.duolingoclone",
+      blockedPermissions: ["android.permission.CAMERA"],
       adaptiveIcon: {
         backgroundColor: "#E6F4FE",
         foregroundImage: "./assets/images/android-icon-foreground.png",
@@ -44,11 +53,10 @@ export default {
       "@clerk/expo",
       "expo-secure-store",
       "@stream-io/video-react-native-sdk",
+      withVoiceOnlyWebRTC,
       [
         "@config-plugins/react-native-webrtc",
         {
-          cameraPermission:
-            "Allow $(PRODUCT_NAME) to access your camera for video lessons.",
           microphonePermission:
             "Allow $(PRODUCT_NAME) to access your microphone for audio lessons.",
         },

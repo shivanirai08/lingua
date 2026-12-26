@@ -1,22 +1,25 @@
+import asyncio
 import os
-from typing import Optional
+from typing import Callable, Optional
 
 from dotenv import load_dotenv
+from getstream.video.rtc.track_util import PcmData
+from getstream.video.rtc.tracks import TrackSubscriptionConfig
+from getstream.video.rtc.pb.stream.video.sfu.models.models_pb2 import (
+    TrackType as StreamTrackType,
+)
 
 # Load Stream keys from the parent repo .env
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
-# Local .env adds OPENAI_API_KEY and can override any key
+# Local .env adds GOOGLE_API_KEY and can override any key
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"), override=True)
 
 from getstream.models import MemberRequest  # noqa: E402
-from openai.types.realtime.realtime_transcription_session_audio_input_turn_detection_param import ServerVad  # noqa: E402
 from vision_agents.core import Agent, AgentLauncher, User, Runner  # noqa: E402
+from vision_agents.core.edge.events import AudioReceivedEvent  # noqa: E402
+from vision_agents.core.edge.types import Participant  # noqa: E402
 from vision_agents.core.instructions import Instructions  # noqa: E402
-from vision_agents.core.llm.events import (  # noqa: E402
-    RealtimeAgentSpeechTranscriptionEvent,
-    RealtimeUserSpeechTranscriptionEvent,
-)
-from vision_agents.plugins import getstream, openai  # noqa: E402
+from vision_agents.plugins import gemini, getstream  # noqa: E402
 
 AGENT_USER_ID = "ai-teacher"
 
@@ -58,36 +61,132 @@ def _language_name_from_call_id(call_id: str) -> Optional[str]:
     return None
 
 
+class VoiceOnlyAgent(Agent):
+    """Keep the lesson on audio and skip incoming video track processing."""
+
+    def _needs_video(self) -> bool:
+        return False
+
+
+class AudioOnlyEdge(getstream.Edge):
+    """Subscribe to student audio only for voice lessons."""
+
+    def _get_subscription_config(self) -> TrackSubscriptionConfig:
+        return TrackSubscriptionConfig(
+            track_types=[StreamTrackType.TRACK_TYPE_AUDIO],
+        )
+
+
+class CaptionGeminiRealtime(gemini.Realtime):
+    """Forward Gemini's streaming transcript chunks to the mobile captions UI."""
+
+    on_transcript: Optional[Callable[[str, str], None]] = None
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._user_caption_parts: list[str] = []
+        self._agent_caption_parts: list[str] = []
+        self._audio_input_logged = False
+
+    async def simple_audio_response(
+        self, pcm: PcmData, participant: Optional[Participant] = None
+    ) -> None:
+        """Log when PCM crosses the agent boundary into Gemini."""
+        if not self._audio_input_logged:
+            self._audio_input_logged = True
+            participant_id = participant.user_id if participant else "unknown"
+            print(
+                f"[Gemini audio input] received {len(pcm.samples)} samples; "
+                f"participant={participant_id}; connected={self.connected}",
+                flush=True,
+            )
+        try:
+            await super().simple_audio_response(pcm, participant)
+        except Exception:
+            print("[Gemini audio input] forwarding to Gemini failed", flush=True)
+            raise
+
+    def _emit_user_speech_transcription(self, text: str, *, mode: str) -> None:
+        super()._emit_user_speech_transcription(text=text, mode=mode)
+        if self.on_transcript and text:
+            print(f"🎤 [User transcript]: {text}", flush=True)
+            self._user_caption_parts.append(text)
+            self.on_transcript("user", "".join(self._user_caption_parts))
+
+    def _emit_agent_speech_transcription(self, text: str, *, mode: str) -> None:
+        super()._emit_agent_speech_transcription(text=text, mode=mode)
+        if self.on_transcript and text:
+            self._agent_caption_parts.append(text)
+            self.on_transcript("agent", "".join(self._agent_caption_parts))
+
+    def _emit_user_speech_ended(self) -> None:
+        super()._emit_user_speech_ended()
+        self._user_caption_parts.clear()
+
+    def _emit_agent_speech_ended(
+        self, response_id: Optional[str] = None, interrupted: bool = False
+    ) -> None:
+        super()._emit_agent_speech_ended(
+            response_id=response_id, interrupted=interrupted
+        )
+        self._agent_caption_parts.clear()
+
+
 async def create_agent(**kwargs) -> Agent:
-    return Agent(
-        edge=getstream.Edge(),
-        llm=openai.Realtime(
-            # server_vad fires on raw audio energy (~100 ms after mic opens) rather
-            # than waiting for semantic speech intent detection (~500 ms+).
-            # This means the agent stops speaking almost immediately when the user
-            # presses the push-and-hold mic button, before they have said a word.
-            realtime_session={
-                "type": "realtime",
-                "audio": {
-                    "input": {
-                        "transcription": {"model": "gpt-4o-mini-transcribe"},
-                        "turn_detection": ServerVad(
-                            type="server_vad",
-                            threshold=0.4,         # low enough to catch ambient noise on mic open
-                            prefix_padding_ms=200,  # capture brief audio before speech onset
-                            silence_duration_ms=400, # commit turn after 400 ms of silence
-                            interrupt_response=True, # stop agent audio the moment VAD fires
-                        ),
-                    }
-                },
-            }
-        ),
+    llm = CaptionGeminiRealtime()
+    agent = VoiceOnlyAgent(
+        edge=AudioOnlyEdge(),
+        llm=llm,
         agent_user=User(name="AI Teacher", id=AGENT_USER_ID),
         instructions=DEFAULT_SYSTEM_PROMPT,
     )
+    audio_frame_logged = False
+
+    @agent.edge.events.subscribe
+    async def log_first_inbound_audio(event: AudioReceivedEvent) -> None:
+        nonlocal audio_frame_logged
+        if audio_frame_logged:
+            return
+
+        participant = event.participant
+        if participant and participant.user_id == AGENT_USER_ID:
+            return
+
+        audio_frame_logged = True
+        participant_id = participant.user_id if participant else "unknown"
+        if event.pcm_data is None:
+            print(
+                f"[Stream audio event] received with no PCM; participant={participant_id}",
+                flush=True,
+            )
+            return
+        print(
+            f"[Stream audio event] received {len(event.pcm_data.samples)} samples; "
+            f"participant={participant_id}",
+            flush=True,
+        )
+
+    print("[agent] Stream subscription: audio only", flush=True)
+    print("[agent] inbound audio diagnostics enabled", flush=True)
+
+    async def send_caption(speaker: str, text: str) -> None:
+        try:
+            await agent.send_custom_event({
+                "type": "transcript_partial",
+                "speaker": speaker,
+                "text": text,
+            })
+        except Exception as e:
+            print(f"[agent] send_custom_event error: {e}")
+
+    llm.on_transcript = lambda speaker, text: asyncio.create_task(
+        send_caption(speaker, text)
+    )
+    return agent
 
 
 async def join_call(agent: Agent, call_type: str, call_id: str, **kwargs) -> None:
+    print(f"[agent session] joining call={call_id}; provider=Gemini", flush=True)
     call = await agent.create_call(call_type, call_id)
 
     # Read lesson context packed into the call's custom data by the mobile app
@@ -120,42 +219,6 @@ async def join_call(agent: Agent, call_type: str, call_id: str, **kwargs) -> Non
     except Exception as e:
         print(f"[agent] Warning: go_live failed (expected for default call type): {e}")
 
-    # Accumulate transcript deltas and forward them as Stream custom events so the
-    # mobile app can display real-time captions word-by-word as speech is generated.
-    partial_agent: list[str] = []
-    partial_user: list[str] = []
-
-    async def on_transcript_event(event) -> None:
-        if isinstance(event, RealtimeAgentSpeechTranscriptionEvent):
-            if event.mode == "delta" and event.text:
-                partial_agent.append(event.text)
-                try:
-                    await agent.send_custom_event({
-                        "type": "transcript_partial",
-                        "speaker": "agent",
-                        "text": "".join(partial_agent),
-                    })
-                except Exception as e:
-                    print(f"[agent] send_custom_event error: {e}")
-            elif event.mode == "final":
-                partial_agent.clear()
-
-        elif isinstance(event, RealtimeUserSpeechTranscriptionEvent):
-            if event.mode == "delta" and event.text:
-                partial_user.append(event.text)
-                try:
-                    await agent.send_custom_event({
-                        "type": "transcript_partial",
-                        "speaker": "user",
-                        "text": "".join(partial_user),
-                    })
-                except Exception as e:
-                    print(f"[agent] send_custom_event error: {e}")
-            elif event.mode == "final":
-                partial_user.clear()
-
-    agent.subscribe(on_transcript_event)
-
     async with agent.join(call):
         # Wait for the student to join (returns immediately if already present)
         await agent.wait_for_participant(timeout=60.0)
@@ -171,9 +234,9 @@ async def join_call(agent: Agent, call_type: str, call_id: str, **kwargs) -> Non
                 f"for example 'Are you ready to get started?' or 'Have you learned any {language_name} before?' "
                 f"Then STOP and wait for the student's reply before teaching anything."
             )
-            await agent.simple_response(" ".join(context_parts))
+            await agent.responses.create(" ".join(context_parts))
         else:
-            await agent.simple_response(
+            await agent.responses.create(
                 f"A student just joined your {language_name} lesson. "
                 f"Greet them warmly and ask one short question — like 'Ready to learn some {language_name}?' "
                 f"Then STOP and wait for their reply before you teach anything."
@@ -185,6 +248,6 @@ async def join_call(agent: Agent, call_type: str, call_id: str, **kwargs) -> Non
 if __name__ == "__main__":
     _require_env("STREAM_API_KEY")
     _require_env("STREAM_API_SECRET")
-    _require_env("OPENAI_API_KEY")
+    _require_env("GOOGLE_API_KEY")
 
     Runner(AgentLauncher(create_agent=create_agent, join_call=join_call)).cli()

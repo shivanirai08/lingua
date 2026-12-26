@@ -111,6 +111,9 @@ export default function LessonScreen() {
       const streamCall = streamClient.call("default", callId);
       await streamCall.join({ create: true });
 
+      // This lesson uses voice only; don't publish a camera track.
+      await streamCall.camera.disable();
+
       // Mute mic immediately — push-to-talk mode prevents echo
       try {
         await streamCall.microphone.disable();
@@ -387,11 +390,14 @@ function ActiveCallContent({
   onRetry: () => void;
 }) {
   const { useMicrophoneState, useCallClosedCaptions } = useCallStateHooks();
-  const { microphone } = useMicrophoneState();
+  const { microphone, isEnabled: micIsEnabled, mediaStream } =
+    useMicrophoneState();
   const captions = useCallClosedCaptions();
   const [isHeld, setIsHeld] = useState(false);
+  const [micError, setMicError] = useState<string | null>(null);
   const [partial, setPartial] = useState<PartialCaption | null>(null);
   const partialTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const micOperationRef = useRef(0);
 
   // Receive real-time partial transcript deltas from the Python agent via Stream custom events
   interface StreamCustomEvent {
@@ -428,16 +434,39 @@ function ActiveCallContent({
 
   const isReady = agentStatus === "connected";
   const showCaptions = partial !== null || captions.length > 0;
+  const hasLiveAudioTrack =
+    mediaStream?.getAudioTracks().some(
+      (track) => track.enabled && track.readyState === "live",
+    ) ?? false;
 
-  function handlePressIn() {
+  async function handlePressIn() {
     if (!isReady) return;
+    const operation = ++micOperationRef.current;
     setIsHeld(true);
-    microphone.enable();
+    setMicError(null);
+    try {
+      await microphone.enable();
+      // A quick release can happen while Android is still opening the mic.
+      if (operation !== micOperationRef.current) {
+        await microphone.disable();
+      }
+    } catch (error) {
+      if (operation !== micOperationRef.current) return;
+      console.error("[lesson] microphone enable failed:", error);
+      setIsHeld(false);
+      setMicError("Mic didn’t start. Check app microphone permission and try again.");
+    }
   }
 
-  function handlePressOut() {
+  async function handlePressOut() {
+    ++micOperationRef.current;
     setIsHeld(false);
-    microphone.disable();
+    try {
+      await microphone.disable();
+    } catch (error) {
+      console.error("[lesson] microphone disable failed:", error);
+      setMicError("Mic couldn’t stop cleanly. Try pressing the mic again.");
+    }
   }
 
   return (
@@ -628,11 +657,16 @@ function ActiveCallContent({
             ]}
           >
             {isHeld
-              ? "Listening..."
+              ? micIsEnabled && hasLiveAudioTrack
+                ? "Mic active — speak now"
+                : "Starting microphone..."
               : isReady
                 ? "Push & hold to speak"
                 : "Waiting for teacher..."}
           </Text>
+          {micError ? (
+            <Text style={styles.micError}>{micError}</Text>
+          ) : null}
         </View>
       </View>
     </>
@@ -878,6 +912,12 @@ const styles = StyleSheet.create({
     fontFamily: "Poppins-Medium",
     fontSize: 14,
     color: colors.neutral.textSecondary,
+  },
+  micError: {
+    color: colors.semantic.error,
+    fontSize: 12,
+    marginTop: 6,
+    textAlign: "center",
   },
   // Feedback row
   feedbackRow: {

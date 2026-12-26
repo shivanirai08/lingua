@@ -12,7 +12,7 @@ A Duolingo-inspired mobile app where an AI teacher joins you on a live voice cal
 ![NativeWind](https://img.shields.io/badge/NativeWind-v5-38BDF8?logo=tailwindcss&logoColor=white)
 ![Clerk](https://img.shields.io/badge/Auth-Clerk-6C47FF?logo=clerk&logoColor=white)
 ![Stream](https://img.shields.io/badge/Video-Stream-005FFF)
-![OpenAI](https://img.shields.io/badge/AI-OpenAI_Realtime-412991?logo=openai&logoColor=white)
+![Gemini](https://img.shields.io/badge/AI-Gemini_Live-4285F4?logo=google&logoColor=white)
 
 </div>
 
@@ -74,7 +74,7 @@ sequenceDiagram
     participant API as ⚙️ Expo API Routes
     participant Stream as 📡 Stream Video
     participant Agent as 🤖 Vision Agent (Python)
-    participant OpenAI as 🧠 OpenAI Realtime
+    participant Gemini as 🧠 Gemini Live
 
     App->>API: POST /api/stream-token (Clerk session)
     API-->>App: Stream user token
@@ -82,15 +82,15 @@ sequenceDiagram
     App->>API: POST /api/agent-session { callId }
     API->>Agent: POST /calls/{callId}/sessions
     Agent->>Stream: Join the same call as "ai-teacher"
-    Agent->>OpenAI: Stream audio both ways
-    OpenAI-->>Agent: Speech + transcripts
+    Agent->>Gemini: Stream audio both ways
+    Gemini-->>Agent: Speech + transcripts
     Agent-->>App: Audio + live caption events
 ```
 
 1. **The app never holds secrets.** It asks the Expo API route `/api/stream-token` for a Stream token, which verifies the Clerk session before signing one.
 2. **The app joins a Stream call** whose ID encodes the language and lesson (for example, `lesson-es-lesson-1-user_123`).
 3. **`/api/agent-session`** asks the Python Vision Agent service to join that same call.
-4. **The agent** (built on [Stream Vision Agents](https://visionagents.ai)) connects to **OpenAI Realtime** and uses server-side voice activity detection to interrupt its speech when you start talking.
+4. **The agent** (built on [Stream Vision Agents](https://visionagents.ai)) connects to **Gemini Live**, which handles speech input, spoken replies, and turn detection.
 5. **Transcripts** flow back to the app as custom call events and render as live captions.
 
 The system prompt keeps the teacher strict: one word at a time, never pretending you answered, and always waiting for your real reply.
@@ -111,8 +111,8 @@ The system prompt keeps the teacher strict: one word at a time, never pretending
 
 **AI teacher service** (`vision-agent/`)
 - Python 3.12+ with [uv](https://docs.astral.sh/uv/)
-- [Vision Agents](https://visionagents.ai) (`getstream` + `openai` plugins)
-- OpenAI Realtime API with `gpt-4o-mini-transcribe` for captions
+- [Vision Agents](https://visionagents.ai) (`getstream` + `gemini` plugins)
+- Gemini Live API for real-time voice conversations and captions
 
 ---
 
@@ -152,13 +152,13 @@ The system prompt keeps the teacher strict: one word at a time, never pretending
 - **Node.js** 20+
 - **Python** 3.12+ and **[uv](https://docs.astral.sh/uv/getting-started/installation/)**
 - **Android Studio** and/or **Xcode** (Stream WebRTC needs a **development build**, so Expo Go won't work)
-- Accounts on [Clerk](https://dashboard.clerk.com), [Stream](https://getstream.io/try-for-free/), [OpenAI](https://platform.openai.com), and optionally [PostHog](https://posthog.com)
+- Accounts on [Clerk](https://dashboard.clerk.com), [Stream](https://getstream.io/try-for-free/), [Google AI Studio](https://aistudio.google.com), and optionally [PostHog](https://posthog.com)
 
 ### 1. Clone & install
 
 ```bash
-git clone https://github.com/SRAYANSH-GUPTA/Linguistical.git
-cd Linguistical
+git clone https://github.com/shivanirai08/lingua
+cd lingua
 npm install
 ```
 
@@ -171,7 +171,7 @@ cp .env.example .env
 Fill in your keys (see [Environment Variables](#-environment-variables)), then create `vision-agent/.env`:
 
 ```bash
-echo "OPENAI_API_KEY=sk-..." > vision-agent/.env
+echo "GOOGLE_API_KEY=..." > vision-agent/.env
 ```
 
 > The Python service also reads `STREAM_API_KEY` and `STREAM_API_SECRET` from the root `.env`, so you don't have to duplicate them.
@@ -210,7 +210,7 @@ After the first native build, run `npx expo start --dev-client` and open the ins
 | `VISION_AGENT_URL` | `.env` | URL of the Python agent service. Default: `http://localhost:8000`. |
 | `POSTHOG_PROJECT_TOKEN` | `.env` | PostHog project token (optional). |
 | `POSTHOG_HOST` | `.env` | PostHog host, for example `https://us.i.posthog.com` (optional). |
-| `OPENAI_API_KEY` | `vision-agent/.env` | OpenAI key for the Realtime API. **Never** put this in the app. |
+| `GOOGLE_API_KEY` | `vision-agent/.env` | Google AI Studio key for Gemini Live. **Never** put this in the app. |
 
 ---
 
@@ -243,9 +243,9 @@ All content is plain, typed TypeScript, with no database required.
 | Problem | Fix |
 |---|---|
 | `Cannot reach vision agent` (503) | Make sure `uv run main.py serve` is running and `VISION_AGENT_URL` is reachable from where Metro runs. |
-| Teacher joins but stays silent | Check `OPENAI_API_KEY` in `vision-agent/.env` and that your account has Realtime API access. |
+| Teacher joins but stays silent | Check `GOOGLE_API_KEY` in `vision-agent/.env` and confirm Gemini Live is available for your key and model. |
 | App crashes in Expo Go | Expected. WebRTC needs a dev build: `npx expo run:android` / `run:ios`. |
-| `Missing required environment variable` | The agent validates `STREAM_API_KEY`, `STREAM_API_SECRET`, and `OPENAI_API_KEY` on boot. |
+| `Missing required environment variable` | The agent validates `STREAM_API_KEY`, `STREAM_API_SECRET`, and `GOOGLE_API_KEY` on boot. |
 | Styles not applying | Clear the Metro cache: `npx expo start -c`. |
 
 ---

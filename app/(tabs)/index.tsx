@@ -1,5 +1,6 @@
 import { useAuth, useUser } from "@clerk/expo";
 import { Ionicons } from "@expo/vector-icons";
+import { useRouter } from "expo-router";
 import {
   Image,
   ScrollView,
@@ -65,6 +66,7 @@ const PLAN_ITEMS = [
 ];
 
 export default function HomeScreen() {
+  const router = useRouter();
   const { user } = useUser();
   const { signOut } = useAuth();
   const { selectedLanguage } = useLanguageStore();
@@ -178,6 +180,7 @@ export default function HomeScreen() {
                   xp_today: xpToday,
                   streak,
                 });
+                router.push("/learn");
               }}
             >
               <Text className="font-poppins-semibold text-[13px] text-lingua-purple">
@@ -197,7 +200,10 @@ export default function HomeScreen() {
           <Text className="font-poppins-semibold text-[17px] text-text-primary">
             {"Today's plan"}
           </Text>
-          <TouchableOpacity activeOpacity={0.7}>
+          <TouchableOpacity
+            activeOpacity={0.7}
+            onPress={() => router.push("/learn")}
+          >
             <Text className="font-poppins-medium text-[13px] text-lingua-blue">
               View all
             </Text>
