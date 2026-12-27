@@ -5,4 +5,8 @@ requires-python = ">=3.12"
 dependencies = [
     "vision-agents[getstream,gemini]",
     "python-dotenv",
+    # aiortc's DTLS handshake hangs with pyOpenSSL 26+ / cryptography 47+,
+    # so the agent never receives the student's audio. Keep these pinned.
+    "pyopenssl>=25,<26",
+    "cryptography>=44,<47",
 ]

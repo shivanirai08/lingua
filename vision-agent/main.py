@@ -16,12 +16,20 @@ load_dotenv(os.path.join(os.path.dirname(__file__), ".env"), override=True)
 
 from getstream.models import MemberRequest  # noqa: E402
 from vision_agents.core import Agent, AgentLauncher, User, Runner  # noqa: E402
-from vision_agents.core.edge.events import AudioReceivedEvent  # noqa: E402
+from google.genai.types import Blob  # noqa: E402
+from vision_agents.core.edge.events import (  # noqa: E402
+    AudioReceivedEvent,
+    TrackRemovedEvent,
+    TrackType,
+)
 from vision_agents.core.edge.types import Participant  # noqa: E402
 from vision_agents.core.instructions import Instructions  # noqa: E402
 from vision_agents.plugins import gemini, getstream  # noqa: E402
 
 AGENT_USER_ID = "ai-teacher"
+GEMINI_REALTIME_MODEL = os.getenv(
+    "GEMINI_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025"
+)
 
 LANGUAGE_NAMES: dict[str, str] = {
     "es": "Spanish",
@@ -80,7 +88,7 @@ class AudioOnlyEdge(getstream.Edge):
 class CaptionGeminiRealtime(gemini.Realtime):
     """Forward Gemini's streaming transcript chunks to the mobile captions UI."""
 
-    on_transcript: Optional[Callable[[str, str], None]] = None
+    on_transcript: Optional[Callable[[str, str, bool], None]] = None
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -111,16 +119,18 @@ class CaptionGeminiRealtime(gemini.Realtime):
         if self.on_transcript and text:
             print(f"🎤 [User transcript]: {text}", flush=True)
             self._user_caption_parts.append(text)
-            self.on_transcript("user", "".join(self._user_caption_parts))
+            self.on_transcript("user", "".join(self._user_caption_parts), False)
 
     def _emit_agent_speech_transcription(self, text: str, *, mode: str) -> None:
         super()._emit_agent_speech_transcription(text=text, mode=mode)
         if self.on_transcript and text:
             self._agent_caption_parts.append(text)
-            self.on_transcript("agent", "".join(self._agent_caption_parts))
+            self.on_transcript("agent", "".join(self._agent_caption_parts), False)
 
     def _emit_user_speech_ended(self) -> None:
         super()._emit_user_speech_ended()
+        if self.on_transcript and self._user_caption_parts:
+            self.on_transcript("user", "".join(self._user_caption_parts), True)
         self._user_caption_parts.clear()
 
     def _emit_agent_speech_ended(
@@ -129,11 +139,13 @@ class CaptionGeminiRealtime(gemini.Realtime):
         super()._emit_agent_speech_ended(
             response_id=response_id, interrupted=interrupted
         )
+        if self.on_transcript and self._agent_caption_parts:
+            self.on_transcript("agent", "".join(self._agent_caption_parts), True)
         self._agent_caption_parts.clear()
 
 
 async def create_agent(**kwargs) -> Agent:
-    llm = CaptionGeminiRealtime()
+    llm = CaptionGeminiRealtime(model=GEMINI_REALTIME_MODEL)
     agent = VoiceOnlyAgent(
         edge=AudioOnlyEdge(),
         llm=llm,
@@ -166,21 +178,40 @@ async def create_agent(**kwargs) -> Agent:
             flush=True,
         )
 
+    @agent.edge.events.subscribe
+    async def on_track_removed(event: TrackRemovedEvent) -> None:
+        participant = event.participant
+        if participant and participant.user_id == AGENT_USER_ID:
+            return
+        if event.track_type != TrackType.AUDIO:
+            return
+        if llm.connected and llm._session is not None:
+            try:
+                # Send 1 second of 16kHz mono PCM16 silence so Gemini's VAD
+                # detects end-of-turn immediately after Push-to-Talk release.
+                silence_bytes = b"\x00\x00" * 16000
+                await llm._session.send_realtime_input(
+                    audio=Blob(data=silence_bytes, mime_type="audio/pcm;rate=16000")
+                )
+                print("[Gemini audio input] sent 1s silence PCM", flush=True)
+            except Exception as e:
+                print(f"[Gemini audio input] silence PCM error: {e}", flush=True)
+
     print("[agent] Stream subscription: audio only", flush=True)
     print("[agent] inbound audio diagnostics enabled", flush=True)
 
-    async def send_caption(speaker: str, text: str) -> None:
+    async def send_caption(speaker: str, text: str, is_final: bool) -> None:
         try:
             await agent.send_custom_event({
-                "type": "transcript_partial",
+                "type": "transcript_final" if is_final else "transcript_partial",
                 "speaker": speaker,
                 "text": text,
             })
         except Exception as e:
             print(f"[agent] send_custom_event error: {e}")
 
-    llm.on_transcript = lambda speaker, text: asyncio.create_task(
-        send_caption(speaker, text)
+    llm.on_transcript = lambda speaker, text, is_final: asyncio.create_task(
+        send_caption(speaker, text, is_final)
     )
     return agent
 

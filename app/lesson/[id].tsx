@@ -1,25 +1,35 @@
-import { Lesson } from "@/types/learning";
+import { LanguageCode, Lesson } from "@/types/learning";
 import { useAuth, useUser } from "@clerk/expo";
 import { Ionicons } from "@expo/vector-icons";
 import {
   Call,
-  CallClosedCaption,
   StreamCall,
   StreamVideo,
   StreamVideoClient,
   useCallStateHooks,
 } from "@stream-io/video-react-native-sdk";
+import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  FlatList,
+  Modal,
   Pressable,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
 } from "react-native";
+import Animated, {
+  FadeInDown,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withSequence,
+  withTiming,
+} from "react-native-reanimated";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { images } from "@/constants/images";
@@ -27,11 +37,22 @@ import { colors } from "@/constants/theme";
 import { LESSONS } from "@/data/lessons";
 import { posthog } from "@/lib/posthog";
 import { useLanguageStore } from "@/store/languageStore";
+import {
+  ChatTranscriptMessage,
+  useLearningStore,
+} from "@/store/learningStore";
 
 type CallStatus = "idle" | "connecting" | "joined" | "error";
 type AgentStatus = "idle" | "connecting" | "connected" | "failed";
+type StreamingCaption = { speaker: "agent" | "user"; text: string };
 
-const AGENT_USER_ID = "ai-teacher";
+interface StreamCustomEvent {
+  custom?: {
+    type?: string;
+    speaker?: "agent" | "user";
+    text?: string;
+  };
+}
 
 export default function LessonScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -39,6 +60,7 @@ export default function LessonScreen() {
   const { user, isLoaded } = useUser();
   const { getToken } = useAuth();
   const { selectedLanguage } = useLanguageStore();
+  const { completeLesson } = useLearningStore();
 
   const lesson = LESSONS.find((l) => l.id === id);
 
@@ -46,12 +68,23 @@ export default function LessonScreen() {
   const [call, setCall] = useState<Call | null>(null);
   const [callStatus, setCallStatus] = useState<CallStatus>("idle");
   const [agentStatus, setAgentStatus] = useState<AgentStatus>("idle");
+  const [showCompleteModal, setShowCompleteModal] = useState(false);
+  const [turnCount, setTurnCount] = useState(0);
 
   const callRef = useRef<Call | null>(null);
   const clientRef = useRef<StreamVideoClient | null>(null);
   const agentSessionRef = useRef<string | null>(null);
   const lessonStartTimeRef = useRef<number | null>(null);
   const abandonedRef = useRef(false);
+  const transcriptRef = useRef<ChatTranscriptMessage[]>([]);
+
+  const handleTranscriptUpdate = useCallback(
+    (messages: ChatTranscriptMessage[]) => {
+      transcriptRef.current = messages;
+      setTurnCount(messages.length);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!isLoaded || !user || !lesson) return;
@@ -194,6 +227,19 @@ export default function LessonScreen() {
     ).catch(() => {});
   }
 
+  async function disconnectCall() {
+    const callId = callRef.current?.id ?? null;
+    const sessionId = agentSessionRef.current;
+    try {
+      await callRef.current?.leave();
+      clientRef.current?.disconnectUser();
+    } catch {}
+    callRef.current = null;
+    clientRef.current = null;
+    agentSessionRef.current = null;
+    stopAgentSession(callId, sessionId);
+  }
+
   async function handleLeave() {
     if (!abandonedRef.current) {
       abandonedRef.current = true;
@@ -205,17 +251,38 @@ export default function LessonScreen() {
         last_question_index: 0,
       });
     }
-    const callId = callRef.current?.id ?? null;
-    const sessionId = agentSessionRef.current;
-    try {
-      await callRef.current?.leave();
-      clientRef.current?.disconnectUser();
-    } catch {}
-    callRef.current = null;
-    clientRef.current = null;
-    agentSessionRef.current = null;
-    stopAgentSession(callId, sessionId);
+    await disconnectCall();
     router.back();
+  }
+
+  async function handleFinishLesson() {
+    if (!lesson) return;
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
+      () => {},
+    );
+    abandonedRef.current = true;
+
+    const languageCode =
+      selectedLanguage ?? (lesson.id.split("-")[0] as LanguageCode);
+    completeLesson(lesson.id, lesson.xpReward, {
+      id: `${lesson.id}-${Date.now()}`,
+      lessonId: lesson.id,
+      lessonTitle: lesson.title,
+      languageCode,
+      completedAt: new Date().toISOString(),
+      xpEarned: lesson.xpReward,
+      messages: transcriptRef.current,
+    });
+
+    posthog.capture("lesson_completed", {
+      lesson_id: lesson.id,
+      language: languageCode,
+      xp_earned: lesson.xpReward,
+      turns_count: transcriptRef.current.length,
+    });
+
+    await disconnectCall();
+    setShowCompleteModal(true);
   }
 
   if (!lesson) {
@@ -223,16 +290,8 @@ export default function LessonScreen() {
       <SafeAreaView
         style={{ flex: 1, backgroundColor: colors.neutral.background }}
       >
-        <View
-          style={{ flex: 1, alignItems: "center", justifyContent: "center" }}
-        >
-          <Text
-            style={{
-              fontFamily: "Poppins-Regular",
-              fontSize: 14,
-              color: colors.neutral.textSecondary,
-            }}
-          >
+        <View className="flex-1 items-center justify-center">
+          <Text className="font-poppins text-sm text-text-secondary">
             Lesson not found
           </Text>
         </View>
@@ -244,46 +303,53 @@ export default function LessonScreen() {
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: "#fff" }}>
-      {/* Header — back left, title center, end call right */}
-      <View style={styles.header}>
+      {/* Header — back left, lesson title center, Finish pill right */}
+      <View className="flex-row items-center justify-between px-4 pt-2 pb-2 border-b border-border">
         <TouchableOpacity
           onPress={handleLeave}
           hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          className="w-10 h-10 rounded-full items-center justify-center bg-surface"
         >
           <Ionicons
             name="chevron-back"
-            size={24}
+            size={22}
             color={colors.neutral.textPrimary}
           />
         </TouchableOpacity>
 
-        <Text style={styles.headerTitle}>AI Teacher</Text>
+        <View className="flex-1 items-center px-2">
+          <Text
+            className="font-poppins-semibold text-base text-text-primary"
+            numberOfLines={1}
+          >
+            AI Voice Teacher
+          </Text>
+          <View className="flex-row items-center gap-1.5 mt-0.5">
+            <View
+              className="w-2 h-2 rounded-full"
+              style={{ backgroundColor: displayStatus.color }}
+            />
+            <Text
+              className="font-poppins-medium text-[11px]"
+              style={{ color: displayStatus.color }}
+            >
+              {displayStatus.label}
+            </Text>
+          </View>
+        </View>
 
         <TouchableOpacity
-          style={styles.endCallButton}
-          onPress={handleLeave}
-          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          onPress={handleFinishLesson}
+          activeOpacity={0.85}
+          className="bg-lingua-green rounded-full px-3.5 py-2"
         >
-          <Ionicons
-            name="call"
-            size={18}
-            color="#fff"
-            style={{ transform: [{ rotate: "135deg" }] }}
-          />
+          <Text className="font-poppins-semibold text-xs text-white">
+            Finish
+          </Text>
         </TouchableOpacity>
       </View>
 
-      {/* Agent status row */}
-      <View style={styles.statusRow}>
-        <View
-          style={[styles.onlineDot, { backgroundColor: displayStatus.color }]}
-        />
-        <Text style={[styles.onlineText, { color: displayStatus.color }]}>
-          {displayStatus.label}
-        </Text>
-      </View>
-
-      {/* Call area + push-to-talk — inside StreamCall so useCallClosedCaptions works */}
+      {/* Main voice + persistent chat transcript area */}
       {callStatus === "joined" && client && call ? (
         <StreamVideo client={client}>
           <StreamCall call={call}>
@@ -292,42 +358,48 @@ export default function LessonScreen() {
               lesson={lesson}
               call={call}
               onRetry={() => startAgentSession(call.id)}
+              onTranscriptUpdate={handleTranscriptUpdate}
             />
           </StreamCall>
         </StreamVideo>
       ) : (
-        <>
-          {/* Pre-join state: no stream context yet */}
-          <View style={styles.callArea}>
+        <View className="flex-1 justify-between">
+          <View className="flex-1 items-center justify-center px-6">
             <Image
               source={images.mascotWelcome}
               contentFit="contain"
-              style={[styles.mascot, { opacity: 0.5 }]}
+              style={styles.preJoinMascot}
             />
             {callStatus === "connecting" && (
-              <View style={styles.responseBubble}>
+              <View className="flex-row items-center bg-surface rounded-2xl px-5 py-4 mt-4 border border-border">
                 <ActivityIndicator
                   size="small"
                   color={colors.primary.purple}
                   style={{ marginRight: 12 }}
                 />
-                <View style={styles.responseBubbleText}>
-                  <Text style={styles.responsePrimary}>Connecting...</Text>
-                  <Text style={styles.responseSecondary}>
-                    Setting up your lesson
+                <View>
+                  <Text className="font-poppins-semibold text-sm text-text-primary">
+                    Connecting to AI Teacher...
+                  </Text>
+                  <Text className="font-poppins text-xs text-text-secondary">
+                    Setting up your voice lesson
                   </Text>
                 </View>
               </View>
             )}
             {callStatus === "error" && (
-              <View style={styles.responseBubble}>
-                <View style={styles.responseBubbleText}>
-                  <Text style={styles.responsePrimary}>Connection failed</Text>
-                  <Text style={styles.responseSecondary}>Tap to retry</Text>
+              <View className="flex-row items-center bg-surface rounded-2xl px-5 py-4 mt-4 border border-border gap-3">
+                <View>
+                  <Text className="font-poppins-semibold text-sm text-text-primary">
+                    Connection failed
+                  </Text>
+                  <Text className="font-poppins text-xs text-text-secondary">
+                    Tap to retry joining the lesson
+                  </Text>
                 </View>
                 <TouchableOpacity
-                  style={styles.retryButton}
                   onPress={startCall}
+                  className="w-10 h-10 rounded-full bg-white items-center justify-center border border-border"
                 >
                   <Ionicons
                     name="refresh-outline"
@@ -338,109 +410,240 @@ export default function LessonScreen() {
               </View>
             )}
           </View>
-          <View style={styles.pushToTalkSection}>
+          <View className="items-center pb-6 pt-3 border-t border-border bg-white">
             <DisabledMicButton callStatus={callStatus} />
           </View>
-        </>
+        </View>
       )}
 
-      {/* Session feedback */}
-      <View style={styles.feedbackRow}>
-        <View style={styles.feedbackItem}>
-          <Text style={styles.feedbackLabel}>Speaking</Text>
-          <Text
-            style={[styles.feedbackValue, { color: colors.semantic.success }]}
-          >
-            Excellent
-          </Text>
+      {/* Lesson Completion Modal */}
+      <Modal
+        visible={showCompleteModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          setShowCompleteModal(false);
+          router.back();
+        }}
+      >
+        <View style={styles.modalBackdrop}>
+          <View className="bg-white rounded-3xl p-6 mx-6 items-center w-[86%]">
+            <Image
+              source={images.treasure}
+              contentFit="contain"
+              style={{ width: 96, height: 96, marginBottom: 12 }}
+            />
+            <Text className="font-poppins-bold text-[22px] text-text-primary text-center">
+              Lesson Complete!
+            </Text>
+            <Text className="font-poppins text-sm text-text-secondary text-center mt-1 mb-5">
+              You practiced {lesson.title} with your AI Teacher.
+            </Text>
+
+            <View className="flex-row w-full gap-3 mb-6">
+              <View className="flex-1 bg-[#FFF5E8] rounded-2xl py-3 items-center">
+                <Text className="font-poppins text-xs text-text-secondary">
+                  XP Earned
+                </Text>
+                <Text className="font-poppins-bold text-xl text-streak mt-0.5">
+                  +{lesson.xpReward} XP
+                </Text>
+              </View>
+              <View className="flex-1 bg-[#EDE9FE] rounded-2xl py-3 items-center">
+                <Text className="font-poppins text-xs text-text-secondary">
+                  Messages
+                </Text>
+                <Text className="font-poppins-bold text-xl text-lingua-purple mt-0.5">
+                  {turnCount}
+                </Text>
+              </View>
+            </View>
+
+            <TouchableOpacity
+              activeOpacity={0.85}
+              onPress={() => {
+                setShowCompleteModal(false);
+                router.back();
+              }}
+              className="w-full bg-lingua-purple rounded-2xl py-3.5 items-center"
+            >
+              <Text className="font-poppins-semibold text-base text-white">
+                Continue
+              </Text>
+            </TouchableOpacity>
+          </View>
         </View>
-        <View style={styles.feedbackDivider} />
-        <View style={styles.feedbackItem}>
-          <Text style={styles.feedbackLabel}>Pronunciation</Text>
-          <Text style={[styles.feedbackValue, { color: colors.primary.blue }]}>
-            Great
-          </Text>
-        </View>
-        <View style={styles.feedbackDivider} />
-        <View style={styles.feedbackItem}>
-          <Text style={styles.feedbackLabel}>Grammar</Text>
-          <Text
-            style={[styles.feedbackValue, { color: colors.primary.purple }]}
-          >
-            Good
-          </Text>
-        </View>
-      </View>
+      </Modal>
     </SafeAreaView>
   );
 }
 
-type PartialCaption = { speaker: "agent" | "user"; text: string };
-
-// Rendered inside StreamCall — accesses live captions and mic state via hooks
+// Rendered inside StreamCall — accesses mic state & live transcript custom events
 function ActiveCallContent({
   agentStatus,
   lesson,
   call,
   onRetry,
+  onTranscriptUpdate,
 }: {
   agentStatus: AgentStatus;
   lesson: Lesson;
   call: Call;
   onRetry: () => void;
+  onTranscriptUpdate: (messages: ChatTranscriptMessage[]) => void;
 }) {
-  const { useMicrophoneState, useCallClosedCaptions } = useCallStateHooks();
-  const { microphone, isEnabled: micIsEnabled, mediaStream } =
-    useMicrophoneState();
-  const captions = useCallClosedCaptions();
+  const { useMicrophoneState } = useCallStateHooks();
+  const {
+    microphone,
+    isEnabled: micIsEnabled,
+    mediaStream,
+  } = useMicrophoneState();
+
   const [isHeld, setIsHeld] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
-  const [partial, setPartial] = useState<PartialCaption | null>(null);
-  const partialTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const micOperationRef = useRef(0);
+  const [messages, setMessages] = useState<ChatTranscriptMessage[]>([]);
+  const [streaming, setStreaming] = useState<StreamingCaption | null>(null);
 
-  // Receive real-time partial transcript deltas from the Python agent via Stream custom events
-  interface StreamCustomEvent {
-    custom?: {
-      type?: string;
-      speaker?: "agent" | "user";
-      text?: string;
-    };
-  }
+  const streamingRef = useRef<StreamingCaption | null>(null);
+  const commitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const micOperationRef = useRef(0);
+  const listRef = useRef<FlatList<ChatTranscriptMessage>>(null);
+
+  // Reanimated pulse for active teacher avatar & mic button
+  const avatarPulse = useSharedValue(1);
+  const micPulse = useSharedValue(1);
+
+  const isTeacherSpeaking = streaming?.speaker === "agent";
+
+  useEffect(() => {
+    if (isTeacherSpeaking) {
+      avatarPulse.value = withRepeat(
+        withSequence(
+          withTiming(1.16, { duration: 550 }),
+          withTiming(1, { duration: 550 }),
+        ),
+        -1,
+        false,
+      );
+    } else {
+      avatarPulse.value = withTiming(1, { duration: 200 });
+    }
+  }, [isTeacherSpeaking, avatarPulse]);
+
+  useEffect(() => {
+    if (isHeld) {
+      micPulse.value = withRepeat(
+        withSequence(
+          withTiming(1.18, { duration: 450 }),
+          withTiming(1.04, { duration: 450 }),
+        ),
+        -1,
+        false,
+      );
+    } else {
+      micPulse.value = withTiming(1, { duration: 180 });
+    }
+  }, [isHeld, micPulse]);
+
+  const avatarRingStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: avatarPulse.value }],
+    opacity: isTeacherSpeaking ? 0.35 : 0,
+  }));
+
+  const micRingStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: micPulse.value }],
+    opacity: isHeld ? 0.3 : 0,
+  }));
+
+  const commitMessage = useCallback((speaker: "agent" | "user", raw: string) => {
+    const text = raw.trim();
+    if (!text) return;
+    setMessages((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && last.speaker === speaker && last.text === text) {
+        return prev;
+      }
+      return [
+        ...prev,
+        {
+          id: `${speaker}-${Date.now()}-${prev.length}`,
+          speaker,
+          text,
+          timestamp: Date.now(),
+        },
+      ];
+    });
+  }, []);
+
+  useEffect(() => {
+    onTranscriptUpdate(messages);
+  }, [messages, onTranscriptUpdate]);
 
   useEffect(() => {
     const unsubscribe = call.on("custom", (event: StreamCustomEvent) => {
       const data = event?.custom ?? {};
-      if (data.type === "transcript_partial" && data.text) {
-        setPartial({ speaker: data.speaker ?? "agent", text: data.text });
-        // Auto-clear if no further deltas arrive (speech ended without a final event)
-        if (partialTimerRef.current) clearTimeout(partialTimerRef.current);
-        partialTimerRef.current = setTimeout(() => setPartial(null), 3000);
+      const speaker: "agent" | "user" =
+        data.speaker === "user" ? "user" : "agent";
+      const text = data.text ?? "";
+
+      if (data.type === "transcript_partial" && text) {
+        // If the other speaker had an uncommitted partial, commit it first
+        if (streamingRef.current && streamingRef.current.speaker !== speaker) {
+          commitMessage(
+            streamingRef.current.speaker,
+            streamingRef.current.text,
+          );
+        }
+        const next: StreamingCaption = { speaker, text };
+        streamingRef.current = next;
+        setStreaming(next);
+
+        if (commitTimerRef.current) clearTimeout(commitTimerRef.current);
+        commitTimerRef.current = setTimeout(() => {
+          if (streamingRef.current) {
+            commitMessage(
+              streamingRef.current.speaker,
+              streamingRef.current.text,
+            );
+            streamingRef.current = null;
+            setStreaming(null);
+          }
+        }, 4000);
+      } else if (data.type === "transcript_final" && text) {
+        if (commitTimerRef.current) clearTimeout(commitTimerRef.current);
+        commitMessage(speaker, text);
+        if (streamingRef.current?.speaker === speaker) {
+          streamingRef.current = null;
+          setStreaming(null);
+        }
       }
     });
+
     return () => {
       unsubscribe();
-      if (partialTimerRef.current) clearTimeout(partialTimerRef.current);
+      if (commitTimerRef.current) clearTimeout(commitTimerRef.current);
     };
-  }, [call]);
+  }, [call, commitMessage]);
 
-  // Clear partial once a committed caption lands (the final transcript is now in captions)
   useEffect(() => {
-    if (captions.length > 0) {
-      setPartial(null);
-      if (partialTimerRef.current) clearTimeout(partialTimerRef.current);
+    if (messages.length > 0 || streaming) {
+      const timer = setTimeout(() => {
+        listRef.current?.scrollToEnd({ animated: true });
+      }, 60);
+      return () => clearTimeout(timer);
     }
-  }, [captions]);
+  }, [messages, streaming]);
 
   const isReady = agentStatus === "connected";
-  const showCaptions = partial !== null || captions.length > 0;
   const hasLiveAudioTrack =
     mediaStream?.getAudioTracks().some(
       (track) => track.enabled && track.readyState === "live",
     ) ?? false;
+  const highlightWords = lesson.vocabulary.map((v) => v.word);
 
   async function handlePressIn() {
     if (!isReady) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     const operation = ++micOperationRef.current;
     setIsHeld(true);
     setMicError(null);
@@ -454,11 +657,14 @@ function ActiveCallContent({
       if (operation !== micOperationRef.current) return;
       console.error("[lesson] microphone enable failed:", error);
       setIsHeld(false);
-      setMicError("Mic didn’t start. Check app microphone permission and try again.");
+      setMicError(
+        "Mic didn’t start. Check app microphone permission and try again.",
+      );
     }
   }
 
   async function handlePressOut() {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     ++micOperationRef.current;
     setIsHeld(false);
     try {
@@ -470,145 +676,107 @@ function ActiveCallContent({
   }
 
   return (
-    <>
-      {/* Call area */}
-      <View style={styles.callArea}>
-        <Image
-          source={images.mascotWelcome}
-          contentFit="contain"
-          style={[
-            styles.mascot,
-            agentStatus === "connecting" && { opacity: 0.5 },
-          ]}
-        />
-
-        {/* Live captions: partial (streaming) takes priority, then committed */}
-        {showCaptions ? (
-          <View style={styles.captionsContainer}>
-            {partial ? (
-              // Partial caption — grows word by word in real time
-              <View
-                style={[
-                  styles.captionBubble,
-                  partial.speaker === "agent"
-                    ? styles.captionBubbleTeacher
-                    : styles.captionBubbleUser,
-                  styles.captionBubblePartial,
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.captionSpeaker,
-                    partial.speaker === "agent"
-                      ? styles.captionSpeakerTeacher
-                      : styles.captionSpeakerUser,
-                  ]}
-                >
-                  {partial.speaker === "agent" ? "AI Teacher" : "You"}
-                </Text>
-                <Text
-                  style={[
-                    styles.captionText,
-                    partial.speaker === "agent"
-                      ? styles.captionTextTeacher
-                      : styles.captionTextUser,
-                  ]}
-                >
-                  {partial.text}
-                </Text>
-              </View>
-            ) : (
-              // Committed captions from Stream's closed captions service
-              captions.map((caption: CallClosedCaption, i: number) => {
-                const isTeacher = caption.user?.id === AGENT_USER_ID;
-                return (
-                  <View
-                    key={`${caption.start_time}-${i}`}
-                    style={[
-                      styles.captionBubble,
-                      isTeacher
-                        ? styles.captionBubbleTeacher
-                        : styles.captionBubbleUser,
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.captionSpeaker,
-                        isTeacher
-                          ? styles.captionSpeakerTeacher
-                          : styles.captionSpeakerUser,
-                      ]}
-                    >
-                      {isTeacher ? "AI Teacher" : (caption.user?.name ?? "You")}
-                    </Text>
-                    <Text
-                      style={[
-                        styles.captionText,
-                        isTeacher
-                          ? styles.captionTextTeacher
-                          : styles.captionTextUser,
-                      ]}
-                    >
-                      {caption.text}
-                    </Text>
-                  </View>
-                );
-              })
-            )}
+    <View className="flex-1 bg-surface">
+      {/* Compact Voice Teacher Banner */}
+      <View className="bg-white px-4 py-3 border-b border-border">
+        <View className="flex-row items-center gap-3">
+          <View className="w-14 h-14 items-center justify-center">
+            <Animated.View style={[styles.avatarPulseRing, avatarRingStyle]} />
+            <View className="w-12 h-12 rounded-full bg-[#EDE9FE] items-center justify-center overflow-hidden">
+              <Image
+                source={images.mascotWelcome}
+                contentFit="contain"
+                style={{ width: 42, height: 42 }}
+              />
+            </View>
           </View>
-        ) : (
-          <>
-            {agentStatus === "connecting" && (
-              <View style={styles.responseBubble}>
+
+          <View className="flex-1">
+            <Text className="font-poppins-semibold text-sm text-text-primary">
+              AI Voice Teacher
+            </Text>
+            <Text className="font-poppins text-xs text-text-secondary">
+              {isTeacherSpeaking
+                ? "Speaking..."
+                : isHeld
+                  ? "Listening to you..."
+                  : agentStatus === "connected"
+                    ? "Hold the mic below to reply"
+                    : "Joining your lesson..."}
+            </Text>
+          </View>
+
+          {isTeacherSpeaking && <SpeakingBars />}
+
+          {agentStatus === "failed" && (
+            <TouchableOpacity
+              onPress={onRetry}
+              className="flex-row items-center gap-1 bg-[#EDE9FE] rounded-full px-3 py-1.5"
+            >
+              <Ionicons
+                name="refresh-outline"
+                size={15}
+                color={colors.primary.purple}
+              />
+              <Text className="font-poppins-semibold text-xs text-lingua-purple">
+                Retry
+              </Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      </View>
+
+      {/* Scrollable Persistent Chat Transcript */}
+      <FlatList
+        ref={listRef}
+        data={messages}
+        keyExtractor={(item) => item.id}
+        contentContainerStyle={styles.chatListContent}
+        showsVerticalScrollIndicator={false}
+        ListEmptyComponent={
+          !streaming && agentStatus === "connecting" ? (
+            <View className="items-center justify-center py-10 px-6">
+              <View className="flex-row items-center bg-white rounded-2xl px-5 py-4 border border-border">
                 <ActivityIndicator
                   size="small"
                   color={colors.primary.purple}
                   style={{ marginRight: 12 }}
                 />
-                <View style={styles.responseBubbleText}>
-                  <Text style={styles.responsePrimary}>Starting lesson...</Text>
-                  <Text style={styles.responseSecondary}>
-                    Your AI teacher is joining
+                <View>
+                  <Text className="font-poppins-semibold text-sm text-text-primary">
+                    Starting lesson...
+                  </Text>
+                  <Text className="font-poppins text-xs text-text-secondary">
+                    Your AI teacher will greet you shortly
                   </Text>
                 </View>
               </View>
-            )}
-
-            {agentStatus === "connected" && (
-              <View style={styles.responseBubble}>
-                <View style={styles.responseBubbleText}>
-                  <Text style={styles.responsePrimary} numberOfLines={1}>
-                    {lesson.aiTeacherPrompt.introMessage.split("!")[0]}!
-                  </Text>
-                  <Text style={styles.responseSecondary}>
-                    Hold the mic to respond 🎙️
-                  </Text>
-                </View>
-              </View>
-            )}
-
-            {agentStatus === "failed" && (
-              <View style={styles.responseBubble}>
-                <View style={styles.responseBubbleText}>
-                  <Text style={styles.responsePrimary}>Agent unavailable</Text>
-                  <Text style={styles.responseSecondary}>Tap to retry</Text>
-                </View>
-                <TouchableOpacity style={styles.retryButton} onPress={onRetry}>
-                  <Ionicons
-                    name="refresh-outline"
-                    size={20}
-                    color={colors.primary.purple}
-                  />
-                </TouchableOpacity>
-              </View>
-            )}
-          </>
+            </View>
+          ) : null
+        }
+        renderItem={({ item }) => (
+          <ChatBubble
+            speaker={item.speaker}
+            text={item.text}
+            highlightWords={highlightWords}
+          />
         )}
-      </View>
+        ListFooterComponent={
+          streaming ? (
+            <ChatBubble
+              speaker={streaming.speaker}
+              text={streaming.text}
+              highlightWords={highlightWords}
+              isStreaming
+            />
+          ) : null
+        }
+      />
 
-      {/* Push-to-talk */}
-      <View style={styles.pushToTalkSection}>
-        <View style={styles.pushToTalkContainer}>
+      {/* Push-to-Talk Bottom Bar */}
+      <View className="bg-white border-t border-border pt-3 pb-4 px-5 items-center">
+        <View className="items-center justify-center w-24 h-24">
+          <Animated.View style={[styles.micPulseRing, micRingStyle]} />
           <Pressable
             onPressIn={handlePressIn}
             onPressOut={handlePressOut}
@@ -618,343 +786,302 @@ function ActiveCallContent({
               (pressed || isHeld) && styles.micButtonOuterActive,
             ]}
           >
-            {({ pressed }) => {
-              const active = pressed || isHeld;
-              return (
-                <View
-                  style={[
-                    styles.micButton,
-                    active && styles.micButtonActive,
-                    !isReady && styles.micButtonDisabled,
-                  ]}
-                >
-                  {agentStatus === "connecting" ? (
-                    <ActivityIndicator
-                      size="small"
-                      color={colors.primary.purple}
-                    />
-                  ) : (
-                    <Ionicons
-                      name={active ? "mic" : "mic-outline"}
-                      size={34}
-                      color={
-                        active
-                          ? "#fff"
-                          : isReady
-                            ? colors.neutral.textPrimary
-                            : colors.neutral.textSecondary
-                      }
-                    />
-                  )}
-                </View>
-              );
-            }}
+            <View
+              style={[
+                styles.micButtonInner,
+                !isReady && styles.micButtonDisabled,
+                isHeld && styles.micButtonActive,
+              ]}
+            >
+              <Ionicons name="mic" size={30} color="#fff" />
+            </View>
           </Pressable>
-          <Text
-            style={[
-              styles.pushToTalkLabel,
-              isHeld && { color: colors.primary.purple },
-            ]}
-          >
-            {isHeld
-              ? micIsEnabled && hasLiveAudioTrack
-                ? "Mic active — speak now"
-                : "Starting microphone..."
-              : isReady
-                ? "Push & hold to speak"
-                : "Waiting for teacher..."}
-          </Text>
-          {micError ? (
-            <Text style={styles.micError}>{micError}</Text>
-          ) : null}
         </View>
+
+        <Text
+          className="font-poppins-semibold text-xs mt-1"
+          style={{
+            color: isHeld
+              ? colors.primary.purple
+              : colors.neutral.textSecondary,
+          }}
+        >
+          {isHeld
+            ? micIsEnabled && hasLiveAudioTrack
+              ? "Listening — speak now"
+              : "Starting microphone..."
+            : isReady
+              ? "Hold to speak"
+              : "Waiting for teacher..."}
+        </Text>
+
+        {micError ? (
+          <Text className="font-poppins text-xs text-error mt-1 text-center">
+            {micError}
+          </Text>
+        ) : null}
       </View>
-    </>
+    </View>
   );
 }
 
-function getDisplayStatus(
-  callStatus: CallStatus,
-  agentStatus: AgentStatus,
-): { color: string; label: string } {
-  if (callStatus === "joined") {
-    const map: Record<AgentStatus, { color: string; label: string }> = {
-      idle: { color: colors.neutral.textSecondary, label: "Setting up..." },
-      connecting: {
-        color: colors.semantic.warning,
-        label: "Joining lesson...",
-      },
-      connected: { color: colors.semantic.success, label: "Online" },
-      failed: { color: colors.semantic.error, label: "Agent unavailable" },
-    };
-    return map[agentStatus];
+function SpeakingBars() {
+  const bar1 = useSharedValue(8);
+  const bar2 = useSharedValue(18);
+  const bar3 = useSharedValue(10);
+
+  useEffect(() => {
+    bar1.value = withRepeat(
+      withSequence(
+        withTiming(20, { duration: 280 }),
+        withTiming(7, { duration: 280 }),
+      ),
+      -1,
+      false,
+    );
+    bar2.value = withRepeat(
+      withSequence(
+        withTiming(9, { duration: 220 }),
+        withTiming(24, { duration: 220 }),
+      ),
+      -1,
+      false,
+    );
+    bar3.value = withRepeat(
+      withSequence(
+        withTiming(18, { duration: 310 }),
+        withTiming(6, { duration: 310 }),
+      ),
+      -1,
+      false,
+    );
+  }, [bar1, bar2, bar3]);
+
+  const s1 = useAnimatedStyle(() => ({ height: bar1.value }));
+  const s2 = useAnimatedStyle(() => ({ height: bar2.value }));
+  const s3 = useAnimatedStyle(() => ({ height: bar3.value }));
+
+  return (
+    <View className="flex-row items-center gap-1 h-7 px-2.5 rounded-full bg-[#EDE9FE]">
+      <Animated.View style={[styles.speakingBar, s1]} />
+      <Animated.View style={[styles.speakingBar, s2]} />
+      <Animated.View style={[styles.speakingBar, s3]} />
+    </View>
+  );
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function renderFormattedTranscript(
+  text: string,
+  highlightWords: string[],
+  isTeacher: boolean,
+) {
+  if (!isTeacher) {
+    return text;
   }
-  const map: Record<CallStatus, { color: string; label: string }> = {
-    idle: { color: colors.neutral.textSecondary, label: "Starting..." },
-    connecting: { color: colors.semantic.warning, label: "Connecting..." },
-    joined: { color: colors.semantic.success, label: "Online" },
-    error: { color: colors.semantic.error, label: "Connection failed" },
-  };
-  return map[callStatus];
+
+  // Highlight quoted words ("Hola", 'Hola') and any lesson vocabulary words
+  const vocabPattern = highlightWords
+    .filter((w) => w.trim().length > 1)
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp);
+
+  const partsPattern = [
+    `"[^"]+"`,
+    `¡[^!]+!`,
+    `¿[^?]+\\?`,
+    ...(vocabPattern.length > 0 ? [`\\b(?:${vocabPattern.join("|")})\\b`] : []),
+  ].join("|");
+
+  const regex = new RegExp(`(${partsPattern})`, "gi");
+  const segments = text.split(regex);
+
+  return segments.map((segment, index) => {
+    if (!segment) return null;
+    const isHighlighted = index % 2 === 1;
+    if (isHighlighted) {
+      return (
+        <Text
+          key={index}
+          className="font-poppins-bold text-lingua-purple"
+        >
+          {segment}
+        </Text>
+      );
+    }
+    return <Text key={index}>{segment}</Text>;
+  });
+}
+
+function ChatBubble({
+  speaker,
+  text,
+  highlightWords = [],
+  isStreaming = false,
+}: {
+  speaker: "agent" | "user";
+  text: string;
+  highlightWords?: string[];
+  isStreaming?: boolean;
+}) {
+  const isTeacher = speaker === "agent";
+
+  return (
+    <Animated.View
+      entering={FadeInDown.duration(180)}
+      style={[
+        styles.bubbleRow,
+        isTeacher ? styles.bubbleRowLeft : styles.bubbleRowRight,
+      ]}
+    >
+      <View
+        className={`max-w-[84%] rounded-2xl px-4 py-3 ${
+          isTeacher
+            ? "bg-white border border-border rounded-tl-sm"
+            : "bg-lingua-purple rounded-tr-sm"
+        }`}
+        style={isTeacher ? styles.teacherBubbleShadow : undefined}
+      >
+        <Text
+          className={`font-poppins-semibold text-[11px] mb-1 ${
+            isTeacher ? "text-lingua-purple" : "text-white/75"
+          }`}
+        >
+          {isTeacher ? "AI Teacher" : "You"}
+          {isStreaming ? " · ..." : ""}
+        </Text>
+        <Text
+          className={`font-poppins text-sm leading-5 ${
+            isTeacher ? "text-text-primary" : "text-white"
+          }`}
+        >
+          {renderFormattedTranscript(text, highlightWords, isTeacher)}
+        </Text>
+      </View>
+    </Animated.View>
+  );
 }
 
 function DisabledMicButton({ callStatus }: { callStatus: CallStatus }) {
   return (
-    <View style={styles.pushToTalkContainer}>
+    <View className="items-center">
       <View style={styles.micButtonOuter}>
-        <View style={[styles.micButton, styles.micButtonDisabled]}>
-          {callStatus === "connecting" ? (
-            <ActivityIndicator size="small" color={colors.primary.purple} />
-          ) : (
-            <Ionicons
-              name="mic-outline"
-              size={34}
-              color={colors.neutral.textSecondary}
-            />
-          )}
+        <View style={[styles.micButtonInner, styles.micButtonDisabled]}>
+          <Ionicons name="mic" size={30} color="#fff" />
         </View>
       </View>
-      <Text style={styles.pushToTalkLabel}>
-        {callStatus === "error" ? "Connection failed" : "Setting up..."}
+      <Text className="font-poppins-medium text-xs text-text-secondary mt-2">
+        {callStatus === "error"
+          ? "Connection error"
+          : "Connecting to lesson..."}
       </Text>
     </View>
   );
 }
 
+function getDisplayStatus(callStatus: CallStatus, agentStatus: AgentStatus) {
+  if (callStatus === "error") {
+    return { label: "Connection failed", color: colors.semantic.error };
+  }
+  if (callStatus !== "joined") {
+    return { label: "Connecting...", color: colors.semantic.streak };
+  }
+  if (agentStatus === "connected") {
+    return { label: "Online · Voice ready", color: colors.semantic.success };
+  }
+  if (agentStatus === "failed") {
+    return { label: "Teacher unavailable", color: colors.semantic.error };
+  }
+  return { label: "Teacher joining...", color: colors.semantic.streak };
+}
+
 const styles = StyleSheet.create({
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 20,
-    paddingTop: 8,
-    paddingBottom: 6,
+  preJoinMascot: {
+    width: 160,
+    height: 160,
+    opacity: 0.7,
   },
-  headerTitle: {
-    flex: 1,
-    textAlign: "center",
-    fontFamily: "Poppins-SemiBold",
-    fontSize: 16,
-    color: colors.neutral.textPrimary,
-  },
-  endCallButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: "#E8453C",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  statusRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 20,
-    paddingBottom: 12,
-  },
-  onlineDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-  },
-  onlineText: {
-    fontFamily: "Poppins-Medium",
-    fontSize: 13,
-  },
-  callArea: {
-    flex: 1,
-    marginHorizontal: 16,
-    borderRadius: 24,
-    backgroundColor: "#F4F2FF",
-    overflow: "hidden",
-    position: "relative",
-  },
-  mascot: {
+  avatarPulseRing: {
     position: "absolute",
-    top: 0,
-    bottom: 80,
-    left: -20,
-    right: -20,
-  },
-  responseBubble: {
-    position: "absolute",
-    bottom: 14,
-    left: 14,
-    right: 14,
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: "#fff",
-    borderRadius: 16,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.08,
-    shadowRadius: 6,
-    elevation: 3,
-  },
-  responseBubbleText: {
-    flex: 1,
-  },
-  responsePrimary: {
-    fontFamily: "Poppins-SemiBold",
-    fontSize: 15,
-    color: colors.neutral.textPrimary,
-  },
-  responseSecondary: {
-    fontFamily: "Poppins-Regular",
-    fontSize: 13,
-    color: colors.neutral.textSecondary,
-    marginTop: 1,
-  },
-  retryButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: "#EDE9FE",
-    alignItems: "center",
-    justifyContent: "center",
-    marginLeft: 10,
-  },
-  // Live captions
-  captionsContainer: {
-    position: "absolute",
-    bottom: 14,
-    left: 14,
-    right: 14,
-    gap: 6,
-  },
-  captionBubble: {
-    borderRadius: 14,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
-    shadowRadius: 4,
-    elevation: 3,
-  },
-  captionBubbleTeacher: {
+    width: 54,
+    height: 54,
+    borderRadius: 27,
     backgroundColor: colors.primary.purple,
   },
-  captionBubbleUser: {
-    backgroundColor: "#fff",
+  speakingBar: {
+    width: 3.5,
+    borderRadius: 2,
+    backgroundColor: colors.primary.purple,
   },
-  captionBubblePartial: {
-    opacity: 0.85,
+  chatListContent: {
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    flexGrow: 1,
   },
-  captionSpeaker: {
-    fontFamily: "Poppins-SemiBold",
-    fontSize: 11,
-    marginBottom: 2,
+  bubbleRow: {
+    marginBottom: 10,
+    flexDirection: "row",
   },
-  captionSpeakerTeacher: {
-    color: "rgba(255,255,255,0.7)",
+  bubbleRowLeft: {
+    justifyContent: "flex-start",
   },
-  captionSpeakerUser: {
-    color: colors.neutral.textSecondary,
+  bubbleRowRight: {
+    justifyContent: "flex-end",
   },
-  captionText: {
-    fontFamily: "Poppins-Regular",
-    fontSize: 14,
+  teacherBubbleShadow: {
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.05,
+    shadowRadius: 4,
+    elevation: 1,
   },
-  captionTextTeacher: {
-    color: "#fff",
-  },
-  captionTextUser: {
-    color: colors.neutral.textPrimary,
-  },
-  // Push-to-talk
-  pushToTalkSection: {
-    paddingVertical: 28,
-    alignItems: "center",
-  },
-  pushToTalkContainer: {
-    alignItems: "center",
-    gap: 14,
+  micPulseRing: {
+    position: "absolute",
+    width: 84,
+    height: 84,
+    borderRadius: 42,
+    backgroundColor: colors.primary.purple,
   },
   micButtonOuter: {
-    width: 104,
-    height: 104,
-    borderRadius: 52,
-    borderWidth: 3,
-    borderColor: "transparent",
+    width: 78,
+    height: 78,
+    borderRadius: 39,
+    backgroundColor: "#EDE9FE",
     alignItems: "center",
     justifyContent: "center",
   },
   micButtonOuterActive: {
-    borderColor: "#C4B5FD",
-    backgroundColor: "#F5F3FF",
+    backgroundColor: "#DDD6FE",
   },
-  micButton: {
-    width: 80,
-    height: 80,
-    borderRadius: 40,
-    backgroundColor: colors.neutral.surface,
+  micButtonInner: {
+    width: 64,
+    height: 64,
+    borderRadius: 32,
+    backgroundColor: colors.primary.purple,
     alignItems: "center",
     justifyContent: "center",
-    shadowColor: "#000",
+    shadowColor: colors.primary.purple,
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.12,
+    shadowOpacity: 0.35,
     shadowRadius: 8,
-    elevation: 4,
+    elevation: 6,
   },
   micButtonActive: {
-    backgroundColor: colors.primary.purple,
-    shadowColor: colors.primary.purple,
-    shadowOpacity: 0.4,
-    shadowRadius: 14,
-    elevation: 8,
+    backgroundColor: colors.primary.deepPurple,
+    transform: [{ scale: 1.06 }],
   },
   micButtonDisabled: {
-    opacity: 0.5,
+    backgroundColor: "#C4B5FD",
+    shadowOpacity: 0,
+    elevation: 0,
   },
-  pushToTalkLabel: {
-    fontFamily: "Poppins-Medium",
-    fontSize: 14,
-    color: colors.neutral.textSecondary,
-  },
-  micError: {
-    color: colors.semantic.error,
-    fontSize: 12,
-    marginTop: 6,
-    textAlign: "center",
-  },
-  // Feedback row
-  feedbackRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 24,
-    paddingVertical: 20,
-    marginHorizontal: 16,
-    marginTop: 4,
-    backgroundColor: "#fff",
-    borderRadius: 20,
-    borderWidth: 1,
-    borderColor: colors.neutral.border,
-    marginBottom: 12,
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.04,
-    shadowRadius: 4,
-    elevation: 1,
-  },
-  feedbackItem: {
+  modalBackdrop: {
     flex: 1,
+    backgroundColor: "rgba(0, 19, 40, 0.55)",
     alignItems: "center",
-    gap: 3,
-  },
-  feedbackLabel: {
-    fontFamily: "Poppins-Regular",
-    fontSize: 12,
-    color: colors.neutral.textSecondary,
-  },
-  feedbackValue: {
-    fontFamily: "Poppins-SemiBold",
-    fontSize: 13,
-  },
-  feedbackDivider: {
-    width: 1,
-    height: 32,
-    backgroundColor: colors.neutral.border,
+    justifyContent: "center",
   },
 });
